@@ -25,9 +25,65 @@ MAX_RETRY = 3
 
 CODE_NO_NETWORK = -1
 
+# 日志详细程度。默认 quiet：只输出状态（HTTP 码 + 成败），不打印响应体。
+# 原因：这个仓库是公开的，Actions 日志任何人可见，而响应体里有积分、连签天数、
+# 旅行目的地等个人明细。要排错时在本地设 WB_LOG_LEVEL=detail 打开完整输出。
+LOG_DETAIL = (os.environ.get("WB_LOG_LEVEL") or "").strip().lower() in ("detail", "debug", "verbose")
+
 
 def log(msg):
     print(msg, flush=True)
+
+
+def log_http(tag, code, body=None, ok=None):
+    """接口调用的状态行。
+
+    quiet 模式下只输出「标签 + HTTP 码 + 成败」，失败时附一句服务端原因
+    （msg/code 字段，只有错误信息，没有个人数据）；detail 模式才打印完整响应体。
+    """
+    if LOG_DETAIL:
+        detail = "" if body is None else " " + json.dumps(masked(body), ensure_ascii=False)
+        log("  [%s] HTTP %s%s" % (tag, code, detail))
+        return
+    if ok is None:
+        ok = isinstance(code, int) and 200 <= code < 300
+    if ok:
+        log("  [%s] ok（HTTP %s）" % (tag, code))
+        return
+    reason = ""
+    if isinstance(body, dict):
+        raw = body.get("msg") or body.get("message") or body.get("code")
+        if raw is not None:
+            reason = "：" + str(raw)[:60]
+    log("  [%s] fail（HTTP %s）%s" % (tag, code, reason))
+
+
+# 状态码 → 对外可说的短语。公开日志里只说发生了什么，不说具体数字。
+CHECKIN_TEXT = {
+    "CLAIMED": "已领取今日签到",
+    "ALREADY": "今日已签过",
+    "INACTIVE": "签到活动未开启",
+    "NETWORK": "网络不可达",
+    "AUTH": "认证被拒，需续期 token",
+    "ERROR": "接口异常",
+    "UNKNOWN": "未识别的返回",
+}
+
+BUDDY_TEXT = {
+    "DEPARTED": "已派出新一趟",
+    "IN_TRIP": "旅行中，待回家领礼物",
+    "LIMIT_REACHED": "今日名额已用完",
+    "NETWORK": "网络不可达",
+    "AUTH": "认证被拒，需续期 token",
+    "ERROR": "处理异常",
+    "UNKNOWN_STATE": "未识别的旅行状态",
+}
+
+
+def brief(item, table):
+    """把结论压成状态短语；遇到未知状态码原样返回，不做臆测。"""
+    code = (item or {}).get("result") or "UNKNOWN"
+    return table.get(code, code)
 
 
 def masked(text):
@@ -129,7 +185,7 @@ def unwrap(body):
 def run_checkin(headers, endpoint):
     """查状态 → 未签才领。返回 (ok, 汇报 dict)。"""
     scode, sbody = post(endpoint + "/v2/billing/meter/checkin-activity-status", headers)
-    log("  [签到-状态] HTTP %s %s" % (scode, json.dumps(masked(sbody), ensure_ascii=False)))
+    log_http("签到-状态", scode, sbody, api_ok(scode, sbody))
 
     if scode == CODE_NO_NETWORK:
         return False, {"result": "NETWORK", "report": "网络不可达，签到未完成"}
@@ -147,7 +203,7 @@ def run_checkin(headers, endpoint):
         return True, {"result": "ALREADY", "report": _fmt_already(status)}
 
     ccode, cbody = post(endpoint + "/v2/billing/meter/daily-checkin", headers)
-    log("  [签到-领取] HTTP %s %s" % (ccode, json.dumps(masked(cbody), ensure_ascii=False)))
+    log_http("签到-领取", ccode, cbody, api_ok(ccode, cbody))
 
     if ccode == CODE_NO_NETWORK:
         return False, {"result": "NETWORK", "report": "领取请求未送达，签到未完成"}
@@ -220,7 +276,7 @@ def run_buddy(headers, endpoint):
     notes = []
     try:
         scode, sbody = get(base + "/buddy/travel/status", headers)
-        log("  [猫猫-状态] HTTP %s %s" % (scode, json.dumps(masked(sbody), ensure_ascii=False)))
+        log_http("猫猫-状态", scode, sbody, api_ok(scode, sbody))
 
         if scode == CODE_NO_NETWORK:
             return {"result": "NETWORK", "report": "网络不可达，猫猫未处理", "notes": notes}
@@ -238,7 +294,7 @@ def run_buddy(headers, endpoint):
         if travel == "arrived":
             ccode, cbody = post(base + "/buddy/travel/claim", headers,
                                 {"record_id": dig(travel_body, "record_id")})
-            log("  [猫猫-领礼物] HTTP %s %s" % (ccode, json.dumps(masked(cbody), ensure_ascii=False)))
+            log_http("猫猫-领礼物", ccode, cbody, api_ok(ccode, cbody))
             got = dig(unwrap(cbody), "reward_credit")
             if api_ok(ccode, cbody) and got is not None:
                 notes.append("领旅行礼物 +%s 积分" % got)
@@ -262,14 +318,14 @@ def run_buddy(headers, endpoint):
                 return {"result": "LIMIT_REACHED",
                         "report": "；".join(notes + ["今日旅行名额已用完，不再派出"])}
             kcode, kbody = get(base + "/buddy/travel/config", headers)
-            log("  [猫猫-目的地] HTTP %s %s" % (kcode, json.dumps(masked(kbody), ensure_ascii=False)))
+            log_http("猫猫-目的地", kcode, kbody, api_ok(kcode, kbody))
             locs = dig(unwrap(kbody), "locations") if 200 <= kcode < 300 else None
             if not locs or not isinstance(locs[0], dict):
                 return {"result": "ERROR", "report": "未取到可派目的地", "notes": notes}
             loc = locs[0]
             dcode, dbody = post(base + "/buddy/travel/depart", headers,
                                 {"location_id": loc.get("id")})
-            log("  [猫猫-派出] HTTP %s %s" % (dcode, json.dumps(masked(dbody), ensure_ascii=False)))
+            log_http("猫猫-派出", dcode, dbody, api_ok(dcode, dbody))
             if 200 <= dcode < 300:
                 depart = unwrap(dbody)
                 name = dig(depart, "location", "name") or loc.get("name") or "?"
@@ -334,7 +390,7 @@ def push_feishu(webhook, title, checkin_line, buddy_line, overall_ok):
                                          headers={"Content-Type": "application/json"})
             with urllib.request.urlopen(req, timeout=15, context=ssl.create_default_context()) as resp:
                 body = json.loads(resp.read().decode("utf-8", "replace"))
-                log("  [飞书] HTTP %s %s" % (resp.status, json.dumps(body, ensure_ascii=False)))
+                log_http("飞书", resp.status, body, body.get("code") == 0)
                 if body.get("code") == 0:
                     return True, ""
                 return False, ("飞书返回码 %s（19001 多为地址不对；机器人若开了签名校验也会失败。"
@@ -379,7 +435,7 @@ def main():
 
     log("=== 1/2 签到 ===")
     checkin_ok, checkin = run_checkin(headers, endpoint)
-    log("  结论：%s" % checkin["report"])
+    log("  结论：%s" % brief(checkin, CHECKIN_TEXT))
 
     # 猫猫独立 try：任何异常都不影响签到结论
     log("=== 2/2 猫猫旅行 ===")
@@ -387,7 +443,7 @@ def main():
         buddy = run_buddy(headers, endpoint)
     except Exception as e:
         buddy = {"result": "ERROR", "report": "猫猫模块异常（%s: %s）" % (type(e).__name__, e)}
-    log("  结论：%s" % buddy.get("report", ""))
+    log("  结论：%s" % brief(buddy, BUDDY_TEXT))
 
     # 整体成败只看签到：签到成功即成功
     overall_ok = checkin_ok
@@ -398,6 +454,9 @@ def main():
     push_ok, push_reason = None, "未配置（缺少 FEISHU_WEBHOOK，本次不推送）"
     if webhook:
         push_ok, push_reason = push_feishu(webhook, "每日自动化", checkin_line, buddy_line, overall_ok)
+        log("  飞书推送：%s" % ("成功" if push_ok else "失败"))
+        if LOG_DETAIL and not push_ok:
+            log("  推送原因：%s" % push_reason)
 
     result = {
         "checkin": {"ok": checkin_ok, **checkin},
@@ -405,18 +464,30 @@ def main():
         "push": {"ok": push_ok, "reason": push_reason},
         "overall_ok": overall_ok,
     }
-    print("RESULT_JSON " + json.dumps(result, ensure_ascii=False))
 
-    # 结果文件只含结论文案，不含 token，供 Actions 写入 step summary
+    # 公开日志只留状态码；积分、连签、目的地等明细只走飞书（私有通道）
+    if LOG_DETAIL:
+        print("RESULT_JSON " + json.dumps(result, ensure_ascii=False))
+    else:
+        public = {
+            "checkin": {"ok": checkin_ok, "result": (checkin or {}).get("result")},
+            "buddy": {"result": (buddy or {}).get("result")},
+            "push": {"ok": push_ok},
+            "overall_ok": overall_ok,
+        }
+        print("RESULT_JSON " + json.dumps(public, ensure_ascii=False))
+
+    # 结果文件供 Actions 写入 step summary（公开可见），同样只放状态，不放明细
     result_file = os.environ.get("WB_RESULT_FILE")
     if result_file:
         try:
             push_line = ("✅ 已推送到飞书" if push_ok
-                         else "❌ 推送失败：%s" % push_reason)
+                         else ("— 未配置" if push_ok is None else "❌ 推送失败"))
             with open(result_file, "w", encoding="utf-8") as f:
                 f.write("| 项目 | 结论 |\n| --- | --- |\n")
-                f.write("| 签到 | %s |\n" % checkin_line)
-                f.write("| 猫猫旅行 | %s |\n" % buddy_line)
+                f.write("| 签到 | %s %s |\n" % ("✅" if checkin_ok else "❌",
+                                              brief(checkin, CHECKIN_TEXT)))
+                f.write("| 猫猫旅行 | %s |\n" % brief(buddy, BUDDY_TEXT))
                 f.write("| 飞书推送 | %s |\n" % push_line)
                 f.write("| 整体 | %s |\n" % ("成功（签到已达成）" if overall_ok else "失败（签到未达成）"))
         except OSError as e:
