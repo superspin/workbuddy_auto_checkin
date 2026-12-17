@@ -2,13 +2,19 @@
 # -*- coding: utf-8 -*-
 """wb_auto.py —— 云端 runner 执行的每日自动化：签到 + 派猫猫旅行，结果推飞书。
 
+支持多账号（本 fork 的扩展）：
+  - 凭证优先取 WB_ACCOUNTS_JSON（JSON 数组，每项 {name, token[, webhook]}），
+    每个账号依次签到、派猫猫，互不影响；
+  - 未配置 WB_ACCOUNTS_JSON 时回退单账号 WB_ACCESS_TOKEN，兼容旧 Secret；
+  - 同一 webhook 下的账号合并成一张飞书卡片；账号自带 webhook 时可分组推不同群。
+
 设计要点：
   1. 一次运行把签到与派猫都做掉；
   2. 先领已到家的旅行积分，再判断能否派新一趟；今日名额已用则不派；
   3. 签到与猫猫状态分开汇报；
-  4. 猫猫失败不污染签到结论 —— 签到成功即整体成功。
+  4. 猫猫失败不污染签到结论 —— 单账号以签定成败，整体以「全部账号签到成功」为准。
 
-凭证来自 GitHub Secret（由本机 refresh_token.py 注入），只读环境变量，不落盘、不打日志。
+凭证来自 GitHub Secret（由本机 refresh_token.py / wb_accounts.py 注入），只读环境变量，不落盘、不打日志。
 """
 
 import json
@@ -350,9 +356,11 @@ def run_buddy(headers, endpoint):
 
 # ---------------------------------------------------------------- 飞书
 
-def push_feishu(webhook, title, checkin_line, buddy_line, overall_ok):
-    """推送到飞书自定义机器人。返回 (ok, reason)。
+def push_feishu(webhook, sections, overall_ok, show_name=None):
+    """把一张卡片推到飞书自定义机器人。返回 (ok, reason)。
 
+    sections: [{"name": 账号名, "checkin_line": ..., "buddy_line": ...}]
+      同一 webhook 下的多个账号合并成一张卡片，减少消息条数。
     重试策略与业务请求、WPS 版保持一致：
       - 网络异常 / HTTP 5xx → 自动重试（最多 MAX_RETRY 次，退避），瞬时故障自愈
       - 飞书业务拒绝（19001 地址无效、机器人开启签名校验等）→ 不重试（重试无用），
@@ -360,15 +368,18 @@ def push_feishu(webhook, title, checkin_line, buddy_line, overall_ok):
     兜底：脚本幂等，当天 cron 有多个时段时，下一次运行会自动再推一遍当天结果。
     """
     color = "green" if overall_ok else "red"
-    lines = [
-        "**%s**" % title,
-        "",
-        "**签到**",
-        checkin_line,
-        "",
-        "**猫猫旅行**",
-        buddy_line,
-    ]
+    lines = []
+    multi = len(sections) > 1
+    # 多账号时即便某个 webhook 只分到一个账号，也标出账号名，免得看不出是谁
+    named = multi if show_name is None else show_name
+    for idx, sec in enumerate(sections):
+        if idx:
+            lines.append("")
+        if named:
+            lines.append("**%s**" % sec["name"])
+        lines.append(sec["checkin_line"])
+        lines.append(sec["buddy_line"])
+    heading = "Buddy 加油站" + (" · %d 个账号" % len(sections) if multi else "")
     payload = {
         "msg_type": "interactive",
         "card": {
@@ -376,7 +387,7 @@ def push_feishu(webhook, title, checkin_line, buddy_line, overall_ok):
             "header": {
                 "template": color,
                 "title": {"tag": "plain_text",
-                          "content": "Buddy 加油站 · %s" % ("成功" if overall_ok else "部分失败")},
+                          "content": "%s · %s" % (heading, "成功" if overall_ok else "部分失败")},
             },
             "elements": [{"tag": "div", "text": {"tag": "lark_md", "content": "\n".join(lines)}}],
         },
@@ -413,83 +424,179 @@ def push_feishu(webhook, title, checkin_line, buddy_line, overall_ok):
             return False, "重试 %d 次后仍异常：%s: %s" % (MAX_RETRY, type(e).__name__, e)
 
 
-# ---------------------------------------------------------------- 主流程
+# ---------------------------------------------------------------- 账号与主流程
 
-def main():
-    token = os.environ.get("WB_ACCESS_TOKEN")
-    webhook = os.environ.get("FEISHU_WEBHOOK")
-    endpoint = os.environ.get("WB_ENDPOINT") or DEFAULT_ENDPOINT
+def _clean_name(text):
+    """账号名只用于展示与日志标签，去掉换行与竖线，避免破坏卡片与表格排版。"""
+    return " ".join(str(text or "").split()).replace("|", "/")[:40]
 
-    if not token:
-        log("缺少环境变量 WB_ACCESS_TOKEN（请在本机运行 refresh_token.py 注入 GitHub Secret）")
-        return 2
-    if not webhook:
-        log("缺少环境变量 FEISHU_WEBHOOK")
 
+def load_accounts():
+    """读取账号列表，返回 (accounts, error)。
+
+    优先 WB_ACCOUNTS_JSON（JSON 数组，支持多账号）：
+        [{"name": "主号", "token": "eyJ..."},
+         {"name": "小号", "token": "eyJ...", "webhook": "https://..."}]
+    name 缺省为「账号N」；webhook 缺省用全局 FEISHU_WEBHOOK。
+    未配置 WB_ACCOUNTS_JSON 时回退单账号 WB_ACCESS_TOKEN，兼容旧 Secret。
+    """
+    raw = (os.environ.get("WB_ACCOUNTS_JSON") or "").strip()
+    if raw:
+        try:
+            data = json.loads(raw)
+        except ValueError as e:
+            return [], "WB_ACCOUNTS_JSON 不是合法 JSON：%s" % e
+        if isinstance(data, dict):
+            data = [data]
+        if not isinstance(data, list):
+            return [], 'WB_ACCOUNTS_JSON 应为账号数组，例如 [{"name":"主号","token":"..."}]'
+        accounts = []
+        for i, item in enumerate(data, 1):
+            if not isinstance(item, dict):
+                continue
+            token = str(item.get("token") or "").strip()
+            if not token:
+                continue
+            accounts.append({
+                "name": _clean_name(item.get("name") or item.get("label") or "账号%d" % i),
+                "token": token,
+                "webhook": str(item.get("webhook") or "").strip(),
+            })
+        if not accounts:
+            return [], "WB_ACCOUNTS_JSON 里没有带 token 的有效账号"
+        return accounts, ""
+    legacy = (os.environ.get("WB_ACCESS_TOKEN") or "").strip()
+    if legacy:
+        return [{"name": _clean_name(os.environ.get("WB_ACCOUNT_NAME") or "默认账号"),
+                 "token": legacy, "webhook": ""}], ""
+    return [], ("缺少环境变量 WB_ACCESS_TOKEN 或 WB_ACCOUNTS_JSON"
+                "（请在本机运行 refresh_token.py / wb_accounts.py 注入 GitHub Secret）")
+
+
+def run_account(account, label, endpoint):
+    """跑一个账号：签到 + 猫猫旅行。返回带展示文案的结果 dict（推送在调用方统一做）。"""
     headers = {
         "Accept": "application/json",
-        "Authorization": "Bearer %s" % token,
+        "Authorization": "Bearer %s" % account["token"],
         "Content-Type": "application/json",
         "User-Agent": "WorkBuddy",
     }
-
-    log("=== 1/2 签到 ===")
+    log("=== %s ===" % label)
+    log("  ── 签到 ──")
     checkin_ok, checkin = run_checkin(headers, endpoint)
     log("  结论：%s" % brief(checkin, CHECKIN_TEXT))
 
     # 猫猫独立 try：任何异常都不影响签到结论
-    log("=== 2/2 猫猫旅行 ===")
+    log("  ── 猫猫旅行 ──")
     try:
         buddy = run_buddy(headers, endpoint)
     except Exception as e:
         buddy = {"result": "ERROR", "report": "猫猫模块异常（%s: %s）" % (type(e).__name__, e)}
     log("  结论：%s" % brief(buddy, BUDDY_TEXT))
 
-    # 整体成败只看签到：签到成功即成功
-    overall_ok = checkin_ok
-    checkin_line = ("✅ " if checkin_ok else "❌ ") + checkin["report"]
-    buddy_line = ("🐱 " + buddy.get("report", "")) if buddy.get("report") else "🐱 无结论"
-
-    # 推送状态与业务结论分开呈现：失败原因可诊断，但不污染签到结论
-    push_ok, push_reason = None, "未配置（缺少 FEISHU_WEBHOOK，本次不推送）"
-    if webhook:
-        push_ok, push_reason = push_feishu(webhook, "每日自动化", checkin_line, buddy_line, overall_ok)
-        log("  飞书推送：%s" % ("成功" if push_ok else "失败"))
-        if LOG_DETAIL and not push_ok:
-            log("  推送原因：%s" % push_reason)
-
-    result = {
+    return {
+        "name": account["name"],
         "checkin": {"ok": checkin_ok, **checkin},
         "buddy": {k: v for k, v in buddy.items() if k != "notes"},
-        "push": {"ok": push_ok, "reason": push_reason},
-        "overall_ok": overall_ok,
+        "overall_ok": checkin_ok,
+        "checkin_line": ("✅ " if checkin_ok else "❌ ") + checkin["report"],
+        "buddy_line": ("🐱 " + buddy.get("report", "")) if buddy.get("report") else "🐱 无结论",
     }
+
+
+def failed_account(name, exc_name):
+    """账号级兜底结果：只报异常类型，不把可能含响应内容的异常信息写进公开日志。"""
+    report = "账号处理异常（%s）" % exc_name
+    return {
+        "name": name,
+        "checkin": {"ok": False, "result": "ERROR", "report": report},
+        "buddy": {"result": "ERROR", "report": "未执行"},
+        "overall_ok": False,
+        "checkin_line": "❌ " + report,
+        "buddy_line": "🐱 未执行",
+    }
+
+
+def main():
+    endpoint = os.environ.get("WB_ENDPOINT") or DEFAULT_ENDPOINT
+    webhook_default = (os.environ.get("FEISHU_WEBHOOK") or "").strip()
+
+    accounts, err = load_accounts()
+    if err:
+        log(err)
+        return 2
+    if not webhook_default:
+        log("缺少环境变量 FEISHU_WEBHOOK（本次不推送）")
+    log("共 %d 个账号" % len(accounts))
+
+    results = []
+    for i, acc in enumerate(accounts, 1):
+        label = ("账号 %d/%d：%s" % (i, len(accounts), acc["name"])) if len(accounts) > 1 else acc["name"]
+        try:
+            res = run_account(acc, label, endpoint)
+        except Exception as e:
+            log("  账号处理异常：%s" % type(e).__name__)
+            res = failed_account(acc["name"], type(e).__name__)
+        results.append(res)
+
+    # 按 webhook 分组推送：账号自带的 webhook 覆盖全局；同一 webhook 的账号合并成一张卡片
+    groups = {}
+    for i, acc in enumerate(accounts):
+        groups.setdefault(acc["webhook"] or webhook_default, []).append(i)
+
+    for webhook, idxs in groups.items():
+        if not webhook:
+            for i in idxs:
+                results[i]["push"] = {"ok": None, "reason": "未配置（缺少 FEISHU_WEBHOOK，本次不推送）"}
+            continue
+        sections = [{"name": results[i]["name"],
+                     "checkin_line": results[i]["checkin_line"],
+                     "buddy_line": results[i]["buddy_line"]} for i in idxs]
+        group_ok = all(results[i]["overall_ok"] for i in idxs)
+        ok, reason = push_feishu(webhook, sections, group_ok, show_name=len(accounts) > 1)
+        log("飞书推送：%s" % ("成功" if ok else "失败"))
+        if LOG_DETAIL and not ok:
+            log("  推送原因：%s" % reason)
+        for i in idxs:
+            results[i]["push"] = {"ok": ok, "reason": reason}
+
+    overall_ok = all(r["overall_ok"] for r in results)
 
     # 公开日志只留状态码；积分、连签、目的地等明细只走飞书（私有通道）
     if LOG_DETAIL:
-        print("RESULT_JSON " + json.dumps(result, ensure_ascii=False))
+        out = {"accounts": [{k: v for k, v in r.items() if k not in ("checkin_line", "buddy_line")}
+                            for r in results],
+               "overall_ok": overall_ok}
     else:
-        public = {
-            "checkin": {"ok": checkin_ok, "result": (checkin or {}).get("result")},
-            "buddy": {"result": (buddy or {}).get("result")},
-            "push": {"ok": push_ok},
-            "overall_ok": overall_ok,
-        }
-        print("RESULT_JSON " + json.dumps(public, ensure_ascii=False))
+        out = {"accounts": [{
+            "name": r["name"],
+            "checkin": {"ok": r["checkin"]["ok"], "result": r["checkin"].get("result")},
+            "buddy": {"result": r["buddy"].get("result")},
+            "push": {"ok": r["push"].get("ok")},
+            "overall_ok": r["overall_ok"],
+        } for r in results], "overall_ok": overall_ok}
+    print("RESULT_JSON " + json.dumps(out, ensure_ascii=False))
 
     # 结果文件供 Actions 写入 step summary（公开可见），同样只放状态，不放明细
     result_file = os.environ.get("WB_RESULT_FILE")
     if result_file:
         try:
-            push_line = ("✅ 已推送到飞书" if push_ok
-                         else ("— 未配置" if push_ok is None else "❌ 推送失败"))
+            ok_count = sum(1 for r in results if r["overall_ok"])
             with open(result_file, "w", encoding="utf-8") as f:
-                f.write("| 项目 | 结论 |\n| --- | --- |\n")
-                f.write("| 签到 | %s %s |\n" % ("✅" if checkin_ok else "❌",
-                                              brief(checkin, CHECKIN_TEXT)))
-                f.write("| 猫猫旅行 | %s |\n" % brief(buddy, BUDDY_TEXT))
-                f.write("| 飞书推送 | %s |\n" % push_line)
-                f.write("| 整体 | %s |\n" % ("成功（签到已达成）" if overall_ok else "失败（签到未达成）"))
+                f.write("| 账号 | 签到 | 猫猫旅行 | 飞书推送 |\n| --- | --- | --- | --- |\n")
+                for r in results:
+                    push_ok = r["push"].get("ok")
+                    push_cell = ("✅ 已推送" if push_ok
+                                 else ("— 未配置" if push_ok is None else "❌ 推送失败"))
+                    f.write("| %s | %s %s | %s | %s |\n" % (
+                        r["name"],
+                        "✅" if r["checkin"]["ok"] else "❌",
+                        brief(r["checkin"], CHECKIN_TEXT),
+                        brief(r["buddy"], BUDDY_TEXT),
+                        push_cell))
+                f.write("| **整体** | %s | | |\n" % (
+                    "✅ 全部签到达成（%d/%d）" % (ok_count, len(results)) if overall_ok
+                    else "❌ 部分失败（仅 %d/%d 签到达成）" % (ok_count, len(results))))
         except OSError as e:
             log("结果文件写入失败：%s" % e)
 
