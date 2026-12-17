@@ -51,6 +51,9 @@ jobs:
         id: run
         env:
           WB_ACCESS_TOKEN: ${{ secrets.WB_ACCESS_TOKEN }}
+          # 多账号：JSON 数组 [{name, token[, webhook]}]，由本机 wb_accounts.py 生成
+          # 只要它存在就优先于单账号的 WB_ACCESS_TOKEN（两者都配时以它为准）
+          WB_ACCOUNTS_JSON: ${{ secrets.WB_ACCOUNTS_JSON }}
           FEISHU_WEBHOOK: ${{ secrets.FEISHU_WEBHOOK }}
           WB_ENDPOINT: https://copilot.tencent.com
           WB_RESULT_FILE: ${{ runner.temp }}/wb_result.json
