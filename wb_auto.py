@@ -81,6 +81,7 @@ BUDDY_TEXT = {
     "LIMIT_REACHED": "今日名额已用完",
     "NETWORK": "网络不可达",
     "AUTH": "认证被拒，需续期 token",
+    "NO_BUDDY": "未激活猫猫，需先在客户端进一次活动页",
     "ERROR": "处理异常",
     "UNKNOWN_STATE": "未识别的旅行状态",
 }
@@ -343,6 +344,11 @@ def run_buddy(headers, endpoint):
             if "limit" in str(msg).lower() or dcode == 429:
                 notes.append("今日旅行名额已用完，不再派出")
                 return {"result": "LIMIT_REACHED", "notes": notes, "report": "；".join(notes)}
+            # 该账号还没领养/激活猫猫（buddy/info 返回 null）：属于首次使用前置条件，
+            # 不是自动化故障，去客户端「Buddy 加油站」活动页看一眼即可激活。
+            if "no active buddy" in str(msg).lower():
+                return {"result": "NO_BUDDY", "notes": notes,
+                        "report": "这个账号还没激活猫猫，先在客户端进一次「Buddy 加油站」活动页"}
             return {"result": "ERROR",
                     "report": "派出失败：%s（HTTP %s）" % (msg or "未知", dcode), "notes": notes}
 
