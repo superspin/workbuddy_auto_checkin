@@ -160,10 +160,12 @@ def find_auth_file():
         os.path.join(home, ".config", "workbuddy-desktop.info"),
         os.path.join(home, ".workbuddy", "auth", "workbuddy-desktop.info"),
     ]
-    for c in candidates:
-        if os.path.exists(c):
-            return c
-    return None
+    found = [c for c in candidates if os.path.exists(c)]
+    if not found:
+        return None
+    # 新版客户端会同时保留旧路径（CodeBuddyExtension）里的历史登录态，
+    # 只改 `~/.workbuddy/auth/` 下的文件；这里始终取最近修改的那份。
+    return max(found, key=os.path.getmtime)
 
 
 def find_runtime():
