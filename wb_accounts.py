@@ -10,12 +10,16 @@ WB_ACCOUNTS_JSON，云端每天就会依次给每个账号签到 + 派猫猫。
     python wb_accounts.py list                # 查看已收集账号（脱敏，含到期时间）
     python wb_accounts.py remove 主号
     python wb_accounts.py export              # 打印 JSON，供手动粘贴到 GitHub Secret
-    python wb_accounts.py push [-R OWNER/REPO]  # 用 gh CLI 写入 Secret WB_ACCOUNTS_JSON
+    python wb_accounts.py push [-R OWNER/REPO]  # 用 gh CLI 写入 Secret WB_ACCOUNTS_JSON（顺带 IYUU_TOKEN）
+    python wb_accounts.py provider [feishu|iyuu] # 查看/切换推送渠道（仓库变量 WB_PUSH_PROVIDER）
     python wb_accounts.py                     # 无参数：交互式菜单（可双击 管理账号.bat）
 
 账号清单默认存于 %USERPROFILE%\\.wb_accounts.json（仅本机，权限仅本人；
 可用环境变量 WB_ACCOUNTS_FILE 覆盖）。明文 token 只出现在该文件与 Secret 里，
 不会打印到控制台，也不会进仓库。
+
+爱语飞飞令牌从环境变量 IYUU_TOKEN 或项目里的 IYUU令牌.txt（仓库目录或其上一级）
+读取，push 时会顺带写入 Secret IYUU_TOKEN（找不到则跳过并提示）。
 """
 
 import base64
@@ -30,6 +34,9 @@ import sys
 
 DEFAULT_REPO = "superspin/workbuddy_auto_checkin"
 SECRET_NAME = "WB_ACCOUNTS_JSON"
+IYUU_SECRET = "IYUU_TOKEN"
+PROVIDER_VAR = "WB_PUSH_PROVIDER"
+PROVIDERS = (("feishu", "飞书机器人"), ("iyuu", "爱语飞飞（iYUU 微信推送）"))
 TOKEN_RE = re.compile(r"----- 以下为 token -----\s*\n(\S+)\s*\n----- 以上为 token -----")
 
 
@@ -250,6 +257,30 @@ def cmd_export():
     return 0
 
 
+def find_iyuu_token():
+    """定位爱语飞飞令牌：环境变量 IYUU_TOKEN → 项目里的 IYUU令牌.txt。返回 (token, 来源)。"""
+    env = (os.environ.get("IYUU_TOKEN") or "").strip()
+    if env:
+        return env, "环境变量 IYUU_TOKEN"
+    here = os.path.dirname(os.path.abspath(__file__))
+    candidates = [
+        os.path.join(here, "IYUU令牌.txt"),
+        os.path.join(os.path.dirname(here), "IYUU令牌.txt"),
+        os.path.join(os.path.expanduser("~"), "IYUU令牌.txt"),
+    ]
+    for path in candidates:
+        if not os.path.isfile(path):
+            continue
+        try:
+            with open(path, "r", encoding="utf-8-sig") as f:
+                token = f.read().strip().splitlines()[0].strip()
+        except (OSError, IndexError):
+            continue
+        if token:
+            return token, path
+    return "", ""
+
+
 def cmd_push(repo=None):
     data = load_accounts()
     if not data:
@@ -273,13 +304,64 @@ def cmd_push(repo=None):
         return 1
     print("已写入 Secret %s（%d 个账号）→ %s" % (SECRET_NAME, len(data), repo))
 
+    # 顺带把爱语飞飞令牌写入 Secret（找不到就提示，不影响账号推送）
+    iyuu_token, iyuu_src = find_iyuu_token()
+    if iyuu_token:
+        q = subprocess.run([gh, "secret", "set", IYUU_SECRET, "-R", repo],
+                           input=iyuu_token.encode("utf-8"),
+                           stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+        if q.returncode == 0:
+            print("已写入 Secret %s（来源：%s，令牌尾号 …%s）"
+                  % (IYUU_SECRET, iyuu_src, iyuu_token[-4:]))
+        else:
+            err = (q.stderr or b"").decode("utf-8", "replace").strip()
+            print("警告：写入 Secret %s 失败：%s" % (IYUU_SECRET, err or "gh 返回非零"))
+    else:
+        print("提示：未找到 IYUU 令牌（环境变量 IYUU_TOKEN 或 IYUU令牌.txt），跳过 Secret %s。"
+              "如需微信推送，补上令牌后再 push 一次。" % IYUU_SECRET)
+
     q = subprocess.run([gh, "secret", "list", "-R", repo],
                        stdout=subprocess.PIPE, stderr=subprocess.PIPE)
     out = (q.stdout or b"").decode("utf-8", "replace")
     if "WB_ACCESS_TOKEN" in out:
         print("提示：仓库里还留着旧 Secret WB_ACCESS_TOKEN。只要 %s 存在，它就会被忽略；" % SECRET_NAME)
         print("      为避免以后续期改错地方，建议删除：gh secret delete WB_ACCESS_TOKEN -R %s" % repo)
-    print("下一步：在 Actions 页手动 Run workflow 一次，确认飞书卡片里出现了全部账号。")
+    print("下一步：在 Actions 页手动 Run workflow 一次，确认推送消息里出现了全部账号。")
+    return 0
+
+
+def cmd_provider(arg=None):
+    """查看/切换推送渠道（仓库变量 WB_PUSH_PROVIDER）。"""
+    gh = shutil.which("gh")
+    if not gh:
+        print("未找到 gh CLI，无法读写仓库变量。可在 GitHub 仓库 Settings → Variables 设置 %s。"
+              % PROVIDER_VAR)
+        return 1
+    repo = os.environ.get("WB_GH_REPO") or DEFAULT_REPO
+    if arg is not None:
+        val = arg.strip().lower()
+        if val not in dict(PROVIDERS):
+            print("无效渠道：%s（可选：%s）" % (arg, " / ".join(k for k, _ in PROVIDERS)))
+            return 1
+        p = subprocess.run([gh, "variable", "set", PROVIDER_VAR, "-R", repo, "--body", val],
+                           stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+        if p.returncode != 0:
+            err = (p.stderr or b"").decode("utf-8", "replace").strip()
+            print("设置失败：%s" % (err or "gh 返回非零"))
+            print("也可在 GitHub 网页设置：仓库 Settings → Secrets and variables → Actions → Variables")
+            return 1
+        print("已设置推送渠道：%s（%s）" % (val, dict(PROVIDERS)[val]))
+        print("说明：在 Actions 页「Run workflow」里选 default 或不选，就会用这个设置；"
+              "手动触发时也可以临时指定另一种渠道。")
+        return 0
+    q = subprocess.run([gh, "variable", "get", PROVIDER_VAR, "-R", repo],
+                       stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+    if q.returncode == 0:
+        cur = (q.stdout or b"").decode("utf-8", "replace").strip() or "feishu"
+        print("当前推送渠道：%s（%s）" % (cur, dict(PROVIDERS).get(cur, "未知，将按 feishu 处理")))
+    else:
+        print("当前推送渠道：未设置（默认 feishu 飞书机器人）")
+    print("切换方式：python wb_accounts.py provider feishu|iyuu（或在管理菜单里选 6）")
     return 0
 
 
@@ -290,8 +372,9 @@ def interactive():
         print("  1. 添加/更新账号（先在 WorkBuddy 客户端登录该账号）")
         print("  2. 查看已收录账号")
         print("  3. 删除账号")
-        print("  4. 推送到 GitHub Secret（%s）" % SECRET_NAME)
+        print("  4. 推送到 GitHub Secret（%s + %s）" % (SECRET_NAME, IYUU_SECRET))
         print("  5. 导出 JSON（手动粘贴用）")
+        print("  6. 切换推送渠道（飞书 / 爱语飞飞）")
         print("  0. 退出")
         try:
             choice = input("请选择：").strip()
@@ -310,6 +393,23 @@ def interactive():
                 cmd_push(None)
             elif choice == "5":
                 cmd_export()
+            elif choice == "6":
+                cmd_provider(None)
+                print("  1) 飞书机器人（feishu）")
+                print("  2) 爱语飞飞（iyuu）")
+                try:
+                    sel = input("选择推送渠道（直接回车取消）：").strip()
+                except (EOFError, KeyboardInterrupt):
+                    sel = ""
+                pick = {"1": "feishu", "2": "iyuu", "feishu": "feishu", "iyuu": "iyuu",
+                        "飞书": "feishu", "爱语飞飞": "iyuu"}.get(sel)
+                if not pick:
+                    print("已取消")
+                elif pick == "iyuu" and not find_iyuu_token()[0]:
+                    print("警告：未找到 IYUU 令牌（环境变量 IYUU_TOKEN 或 IYUU令牌.txt），"
+                          "云端会提示「缺少 IYUU_TOKEN」。先把令牌放好后，再选 4 推送一次。")
+                else:
+                    cmd_provider(pick)
             elif choice == "0":
                 return 0
             else:
@@ -341,6 +441,8 @@ def main(argv):
                 i = argv.index(flag)
                 repo = argv[i + 1] if i + 1 < len(argv) else None
         return cmd_push(repo)
+    if cmd == "provider":
+        return cmd_provider(argv[1] if len(argv) > 1 else None)
     print(__doc__)
     return 1
 
