@@ -1,7 +1,7 @@
 # 多账号支持
 
 本 fork 在原项目基础上增加了 **多 WorkBuddy 账号** 支持：一次定时运行里依次给每个账号
-签到、领猫猫礼物并派出新一趟，结果合并成一张飞书卡片。
+签到、领猫猫礼物并派出新一趟，结果合并成一条推送消息（飞书卡片或爱语飞飞微信，见下文）。
 
 ## 工作方式
 
@@ -65,14 +65,50 @@ token 约 28 天过期（`wb_accounts.py list` 会显示剩余天数）。过期
   `结论：今日已签过` 等，不含积分、连签天数、目的地。
 - Step Summary（公开）是一张表：
 
-  | 账号 | 签到 | 猫猫旅行 | 飞书推送 |
+  | 账号 | 签到 | 猫猫旅行 | 推送 |
   | --- | --- | --- | --- |
   | 主号 | ✅ 今日已签过 | 旅行中，待回家领礼物 | ✅ 已推送 |
   | 小号 | ❌ 认证被拒，需续期 token | 认证被拒，需续期 token | ✅ 已推送 |
   | **整体** | ❌ 部分失败（仅 1/2 签到达成） | | |
 
-- 飞书卡片（私有）保留完整明细，每个账号一小段；同一 webhook 的账号合并在同一张卡片里。
+- 推送消息（私有）保留完整明细，每个账号一小段；飞书模式下同一 webhook 的账号合并在同一张卡片里。
 - 单个账号失败（token 过期、网络异常、模块异常）不会影响其它账号；整体成功 = 全部账号签到成功。
+
+## 推送渠道：飞书 / 爱语飞飞
+
+用仓库变量 `WB_PUSH_PROVIDER` 选择，默认 `feishu`：
+
+| 值 | 渠道 | 需要的凭证（Secret） | 消息形式 |
+| --- | --- | --- | --- |
+| `feishu` | 飞书自定义机器人 | `FEISHU_WEBHOOK` | 彩色卡片，含账号名与签到/猫猫明细 |
+| `iyuu` | 爱语飞飞（iYUU 微信公众号） | `IYUU_TOKEN` | 纯文本：标题 + 各账号两三行结论 |
+
+切换方法（任选其一）：
+
+```bash
+python wb_accounts.py provider           # 查看当前渠道
+python wb_accounts.py provider iyuu      # 切到爱语飞飞（云端下次运行生效）
+python wb_accounts.py provider feishu    # 切回飞书
+```
+
+- 也可以双击 `管理账号.bat` → 选 `6`。
+- 或在 GitHub 仓库 `Settings → Secrets and variables → Actions → Variables` 改 `WB_PUSH_PROVIDER`。
+- 或在 Actions 页手动 `Run workflow` 时在 `push_provider` 下拉里临时指定 `feishu` / `iyuu`
+  （只影响这一次，不改仓库设置）。
+
+配置爱语飞飞：
+
+1. 到 https://iyuu.cn/ 用微信扫码关注，获取「IYUU令牌」（形如 `IYUU...`）
+2. 把令牌存到工作区 `IYUU令牌.txt`（仓库目录或其上一级），或设环境变量 `IYUU_TOKEN`
+3. 运行 `python wb_accounts.py push`：会同时写入 Secret `WB_ACCOUNTS_JSON` 和 `IYUU_TOKEN`
+   （也可在 GitHub 网页手动把令牌加到 Secret `IYUU_TOKEN`）
+4. 切换渠道后手动 Run workflow 一次，确认微信收到消息
+
+爱语飞飞接口：`POST https://iyuu.cn/<令牌>.send`，JSON 体 `{"text": 标题, "desp": 正文}`，
+返回 `{"errcode": 0, "errmsg": "ok"}` 为成功；`errcode 404` 多为令牌不对。
+多账号时全部账号合并成一条消息（标题带账号数，正文用「【账号名】」分段）。
+`WB_PUSH_PROVIDER=iyuu` 时账号条目里的 `webhook` 字段不生效（那是飞书专用）。
+缺 `IYUU_TOKEN` 或 `FEISHU_WEBHOOK` 时只是不推送，签到/猫猫仍照常执行。
 
 ## 本地排错
 
@@ -80,6 +116,7 @@ token 约 28 天过期（`wb_accounts.py list` 会显示剩余天数）。过期
 # 打印完整响应体（默认关闭，避免公开日志泄露明细）
 WB_LOG_LEVEL=detail python wb_auto.py
 
-# 不上云，直接用 JSON 跑一遍（不配 FEISHU_WEBHOOK 则不推送）
+# 不上云，直接用 JSON 跑一遍（不配对应推送凭证则不推送）
 WB_ACCOUNTS_JSON='[{"name":"主号","token":"..."}]' python wb_auto.py
+WB_PUSH_PROVIDER=iyuu IYUU_TOKEN='IYUU...' python wb_auto.py
 ```
