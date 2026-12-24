@@ -1,12 +1,17 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
-"""wb_auto.py —— 云端 runner 执行的每日自动化：签到 + 派猫猫旅行，结果推飞书。
+"""wb_auto.py —— 云端 runner 执行的每日自动化：签到 + 派猫猫旅行，结果推送到飞书或爱语飞飞。
+
+推送渠道由 WB_PUSH_PROVIDER 选择（默认 feishu）：
+  - feishu：飞书自定义机器人卡片，凭证 FEISHU_WEBHOOK；
+  - iyuu：爱语飞飞（iYUU）微信公众号文本消息，凭证 IYUU_TOKEN。
 
 支持多账号（本 fork 的扩展）：
   - 凭证优先取 WB_ACCOUNTS_JSON（JSON 数组，每项 {name, token[, webhook]}），
     每个账号依次签到、派猫猫，互不影响；
   - 未配置 WB_ACCOUNTS_JSON 时回退单账号 WB_ACCESS_TOKEN，兼容旧 Secret；
-  - 同一 webhook 下的账号合并成一张飞书卡片；账号自带 webhook 时可分组推不同群。
+  - 飞书：同一 webhook 下的账号合并成一张卡片；账号自带 webhook 时可分组推不同群；
+  - 爱语飞飞：全部账号合并成一条消息（标题 + 正文），无需 webhook。
 
 设计要点：
   1. 一次运行把签到与派猫都做掉；
@@ -23,9 +28,11 @@ import ssl
 import sys
 import time
 import urllib.error
+import urllib.parse
 import urllib.request
 
 DEFAULT_ENDPOINT = "https://copilot.tencent.com"
+IYUU_SEND_URL = "https://iyuu.cn/%s.send"
 REQUEST_TIMEOUT = 20
 MAX_RETRY = 3
 
@@ -430,6 +437,82 @@ def push_feishu(webhook, sections, overall_ok, show_name=None):
             return False, "重试 %d 次后仍异常：%s: %s" % (MAX_RETRY, type(e).__name__, e)
 
 
+# ---------------------------------------------------------------- 爱语飞飞
+# 文档：GET/POST https://iyuu.cn/<IYUU令牌>.send，参数 text(标题) + desp(正文)；
+# POST 推荐用 JSON 体（application/json; charset=UTF-8），回应
+# {"errcode": 0, "errmsg": "ok"} 即成功，否则为错误（404 多为令牌不对）。
+
+def resolve_provider():
+    """读取推送渠道：WB_PUSH_PROVIDER=feishu|iyuu（缺省 feishu）。返回 (provider, warn)。"""
+    raw = (os.environ.get("WB_PUSH_PROVIDER") or "").strip().lower()
+    if not raw:
+        return "feishu", ""
+    if raw in ("feishu", "lark"):
+        return "feishu", ""
+    if raw in ("iyuu", "iyuu.cn", "wechat"):
+        return "iyuu", ""
+    return "feishu", "未知的 WB_PUSH_PROVIDER=%r，已回退为 feishu（可选 feishu / iyuu）" % raw
+
+
+def push_iyuu(token, sections, overall_ok):
+    """把汇总文本推到爱语飞飞（微信公众号）。返回 (ok, reason)。
+
+    sections 与飞书推送相同；多账号按段落合并成一条纯文本消息。
+    重试策略与飞书一致：网络异常 / HTTP 5xx 退避重试，业务错误不重试。
+    """
+    title = "Buddy 加油站 · " + ("成功" if overall_ok else "部分失败")
+    multi = len(sections) > 1
+    if multi:
+        title += "（%d 个账号）" % len(sections)
+    lines = []
+    for idx, sec in enumerate(sections):
+        if idx:
+            lines.append("")
+        if multi:
+            lines.append("【%s】" % sec["name"])
+        lines.append(sec["checkin_line"])
+        lines.append(sec["buddy_line"])
+    payload = {"text": title, "desp": "\n".join(lines)}
+    data = json.dumps(payload, ensure_ascii=False).encode("utf-8")
+    url = IYUU_SEND_URL % urllib.parse.quote(token, safe="")
+    attempt = 0
+    while True:
+        attempt += 1
+        try:
+            req = urllib.request.Request(url, data=data, method="POST", headers={
+                "Content-Type": "application/json; charset=UTF-8",
+                "Accept": "application/json",
+            })
+            with urllib.request.urlopen(req, timeout=15, context=ssl.create_default_context()) as resp:
+                text = resp.read().decode("utf-8", "replace")
+                try:
+                    body = json.loads(text)
+                except ValueError:
+                    body = None
+                ok = isinstance(body, dict) and body.get("errcode") == 0
+                log_http("爱语飞飞", resp.status, body, ok)
+                if ok:
+                    return True, ""
+                if isinstance(body, dict):
+                    return False, ("爱语飞飞返回 errcode=%s errmsg=%s（errcode 404 多为令牌不对，"
+                                   "检查 Secret IYUU_TOKEN 是否完整）"
+                                   % (body.get("errcode"), body.get("errmsg")))
+                return False, "爱语飞飞返回了无法识别的响应（HTTP %s）" % resp.status
+        except urllib.error.HTTPError as e:
+            if e.code >= 500 and attempt < MAX_RETRY:
+                log("  [爱语飞飞] HTTP %s，退避后重试（%d/%d）" % (e.code, attempt, MAX_RETRY))
+                time.sleep(2.0 * attempt)
+                continue
+            return False, "HTTP %s" % e.code
+        except Exception as e:
+            if attempt < MAX_RETRY:
+                log("  [爱语飞飞] 请求异常，退避后重试（%d/%d）：%s: %s"
+                    % (attempt, MAX_RETRY, type(e).__name__, e))
+                time.sleep(2.0 * attempt)
+                continue
+            return False, "重试 %d 次后仍异常：%s: %s" % (MAX_RETRY, type(e).__name__, e)
+
+
 # ---------------------------------------------------------------- 账号与主流程
 
 def _clean_name(text):
@@ -525,14 +608,21 @@ def failed_account(name, exc_name):
 
 def main():
     endpoint = os.environ.get("WB_ENDPOINT") or DEFAULT_ENDPOINT
+    provider, provider_warn = resolve_provider()
+    if provider_warn:
+        log(provider_warn)
     webhook_default = (os.environ.get("FEISHU_WEBHOOK") or "").strip()
+    iyuu_token = (os.environ.get("IYUU_TOKEN") or "").strip()
+    log("推送渠道：%s" % ("爱语飞飞（iYUU 微信）" if provider == "iyuu" else "飞书"))
 
     accounts, err = load_accounts()
     if err:
         log(err)
         return 2
-    if not webhook_default:
+    if provider == "feishu" and not webhook_default:
         log("缺少环境变量 FEISHU_WEBHOOK（本次不推送）")
+    if provider == "iyuu" and not iyuu_token:
+        log("缺少环境变量 IYUU_TOKEN（本次不推送）")
     log("共 %d 个账号" % len(accounts))
 
     results = []
@@ -545,34 +635,50 @@ def main():
             res = failed_account(acc["name"], type(e).__name__)
         results.append(res)
 
-    # 按 webhook 分组推送：账号自带的 webhook 覆盖全局；同一 webhook 的账号合并成一张卡片
-    groups = {}
-    for i, acc in enumerate(accounts):
-        groups.setdefault(acc["webhook"] or webhook_default, []).append(i)
-
-    for webhook, idxs in groups.items():
-        if not webhook:
-            for i in idxs:
-                results[i]["push"] = {"ok": None, "reason": "未配置（缺少 FEISHU_WEBHOOK，本次不推送）"}
-            continue
-        sections = [{"name": results[i]["name"],
-                     "checkin_line": results[i]["checkin_line"],
-                     "buddy_line": results[i]["buddy_line"]} for i in idxs]
-        group_ok = all(results[i]["overall_ok"] for i in idxs)
-        ok, reason = push_feishu(webhook, sections, group_ok, show_name=len(accounts) > 1)
-        log("飞书推送：%s" % ("成功" if ok else "失败"))
-        if LOG_DETAIL and not ok:
-            log("  推送原因：%s" % reason)
-        for i in idxs:
-            results[i]["push"] = {"ok": ok, "reason": reason}
-
     overall_ok = all(r["overall_ok"] for r in results)
 
-    # 公开日志只留状态码；积分、连签、目的地等明细只走飞书（私有通道）
+    if provider == "iyuu":
+        if not iyuu_token:
+            for r in results:
+                r["push"] = {"ok": None, "reason": "未配置（缺少 IYUU_TOKEN，本次不推送）"}
+        else:
+            sections = [{"name": r["name"],
+                         "checkin_line": r["checkin_line"],
+                         "buddy_line": r["buddy_line"]} for r in results]
+            ok, reason = push_iyuu(iyuu_token, sections, overall_ok)
+            log("爱语飞飞推送：%s" % ("成功" if ok else "失败"))
+            if LOG_DETAIL and not ok:
+                log("  推送原因：%s" % reason)
+            for r in results:
+                r["push"] = {"ok": ok, "reason": reason}
+    else:
+        # 按 webhook 分组推送：账号自带的 webhook 覆盖全局；同一 webhook 的账号合并成一张卡片
+        groups = {}
+        for i, acc in enumerate(accounts):
+            groups.setdefault(acc["webhook"] or webhook_default, []).append(i)
+
+        for webhook, idxs in groups.items():
+            if not webhook:
+                for i in idxs:
+                    results[i]["push"] = {"ok": None, "reason": "未配置（缺少 FEISHU_WEBHOOK，本次不推送）"}
+                continue
+            sections = [{"name": results[i]["name"],
+                         "checkin_line": results[i]["checkin_line"],
+                         "buddy_line": results[i]["buddy_line"]} for i in idxs]
+            group_ok = all(results[i]["overall_ok"] for i in idxs)
+            ok, reason = push_feishu(webhook, sections, group_ok, show_name=len(accounts) > 1)
+            log("飞书推送：%s" % ("成功" if ok else "失败"))
+            if LOG_DETAIL and not ok:
+                log("  推送原因：%s" % reason)
+            for i in idxs:
+                results[i]["push"] = {"ok": ok, "reason": reason}
+
+    # 公开日志只留状态码；积分、连签、目的地等明细只走推送（私有通道）
     if LOG_DETAIL:
         out = {"accounts": [{k: v for k, v in r.items() if k not in ("checkin_line", "buddy_line")}
                             for r in results],
-               "overall_ok": overall_ok}
+               "overall_ok": overall_ok,
+               "push_provider": provider}
     else:
         out = {"accounts": [{
             "name": r["name"],
@@ -580,7 +686,7 @@ def main():
             "buddy": {"result": r["buddy"].get("result")},
             "push": {"ok": r["push"].get("ok")},
             "overall_ok": r["overall_ok"],
-        } for r in results], "overall_ok": overall_ok}
+        } for r in results], "overall_ok": overall_ok, "push_provider": provider}
     print("RESULT_JSON " + json.dumps(out, ensure_ascii=False))
 
     # 结果文件供 Actions 写入 step summary（公开可见），同样只放状态，不放明细
@@ -589,7 +695,7 @@ def main():
         try:
             ok_count = sum(1 for r in results if r["overall_ok"])
             with open(result_file, "w", encoding="utf-8") as f:
-                f.write("| 账号 | 签到 | 猫猫旅行 | 飞书推送 |\n| --- | --- | --- | --- |\n")
+                f.write("| 账号 | 签到 | 猫猫旅行 | 推送 |\n| --- | --- | --- | --- |\n")
                 for r in results:
                     push_ok = r["push"].get("ok")
                     push_cell = ("✅ 已推送" if push_ok
