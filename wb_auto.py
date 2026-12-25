@@ -550,6 +550,7 @@ def load_accounts():
                 "name": _clean_name(item.get("name") or item.get("label") or "账号%d" % i),
                 "token": token,
                 "webhook": str(item.get("webhook") or "").strip(),
+                "endpoint": str(item.get("endpoint") or "").strip(),
             })
         if not accounts:
             return [], "WB_ACCOUNTS_JSON 里没有带 token 的有效账号"
@@ -629,7 +630,7 @@ def main():
     for i, acc in enumerate(accounts, 1):
         label = ("账号 %d/%d：%s" % (i, len(accounts), acc["name"])) if len(accounts) > 1 else acc["name"]
         try:
-            res = run_account(acc, label, endpoint)
+            res = run_account(acc, label, acc.get("endpoint") or endpoint)
         except Exception as e:
             log("  账号处理异常：%s" % type(e).__name__)
             res = failed_account(acc["name"], type(e).__name__)

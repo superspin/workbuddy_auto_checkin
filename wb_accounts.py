@@ -12,6 +12,7 @@ WB_ACCOUNTS_JSON，云端每天就会依次给每个账号签到 + 派猫猫。
     python wb_accounts.py export              # 打印 JSON，供手动粘贴到 GitHub Secret
     python wb_accounts.py push [-R OWNER/REPO]  # 用 gh CLI 写入 Secret WB_ACCOUNTS_JSON（顺带 IYUU_TOKEN）
     python wb_accounts.py provider [feishu|iyuu] # 查看/切换推送渠道（仓库变量 WB_PUSH_PROVIDER）
+    python wb_accounts.py local [--dry-run]    # 本机签到：现读 WorkDaddy/WorkBuddy 最新登录态（不退出登录）
     python wb_accounts.py                     # 无参数：交互式菜单（可双击 管理账号.bat）
 
 账号清单默认存于 %USERPROFILE%\\.wb_accounts.json（仅本机，权限仅本人；
@@ -375,6 +376,7 @@ def interactive():
         print("  4. 推送到 GitHub Secret（%s + %s）" % (SECRET_NAME, IYUU_SECRET))
         print("  5. 导出 JSON（手动粘贴用）")
         print("  6. 切换推送渠道（飞书 / 爱语飞飞）")
+        print("  7. 本机立即签到（读取 WorkDaddy/客户端最新登录态，不会退出账号）")
         print("  0. 退出")
         try:
             choice = input("请选择：").strip()
@@ -410,6 +412,9 @@ def interactive():
                           "云端会提示「缺少 IYUU_TOKEN」。先把令牌放好后，再选 4 推送一次。")
                 else:
                     cmd_provider(pick)
+            elif choice == "7":
+                import wb_local
+                wb_local.main([])
             elif choice == "0":
                 return 0
             else:
@@ -443,6 +448,9 @@ def main(argv):
         return cmd_push(repo)
     if cmd == "provider":
         return cmd_provider(argv[1] if len(argv) > 1 else None)
+    if cmd == "local":
+        import wb_local
+        return wb_local.main(argv[1:])
     print(__doc__)
     return 1
 
