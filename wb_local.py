@@ -11,8 +11,16 @@
 
 用法：
     python wb_local.py                 # 立即本机签到（默认走爱语飞飞推送）
+    python wb_local.py --sync-only     # 只把最新登录态同步到 GitHub Secret（不本地签到、不推送）
+    python wb_local.py --sync-cloud    # 先同步 Secret，再本机签到
     python wb_local.py --dry-run       # 只列出将使用的账号与到期时间，不调接口
     WB_PUSH_PROVIDER=feishu python wb_local.py   # 临时改用飞书推送
+
+云端分工（2026-12-25 起）：
+  - 本机计划任务（08:17/14:17/20:17）运行 `wb_local.py --sync-only`，只读最新登录态
+    并写入仓库 Secret WB_ACCOUNTS_JSON；不刷新 token、不改登录文件。
+  - GitHub Actions 定时（08:47/14:47/20:47）用该 Secret 快照签到；只拿 access token
+    调业务接口，不刷新 token。电脑关机一两天时，云端继续使用最近一次同步的登录态。
 
 登录态来源（按账号 uid 合并，取 lastRefreshTime / 文件时间最新的那一份）：
   - WorkDaddy 账号备份：%APPDATA%\\WorkDaddy\\profiles\\*\\accounts\\*.info
@@ -25,6 +33,7 @@
 import glob
 import json
 import os
+import shutil
 import subprocess
 import sys
 import time
@@ -254,8 +263,52 @@ def resolve_accounts(dry_run=False):
     return resolved, skipped
 
 
+def find_gh():
+    """定位 gh CLI（计划任务的 PATH 可能不包含它）。"""
+    candidates = [
+        shutil.which("gh"),
+        r"C://Program Files//GitHub CLI//gh.exe",
+        os.path.expandvars(r"%LOCALAPPDATA%\Programs\GitHub CLI\gh.exe"),
+    ]
+    for path in candidates:
+        if path and os.path.isfile(path):
+            return path
+    return ""
+
+
+def sync_cloud(resolved):
+    """把最新登录态快照写入 GitHub Secret WB_ACCOUNTS_JSON。只发送，不打印 token。"""
+    repo = os.environ.get("WB_GH_REPO") or wa.DEFAULT_REPO
+    payload = []
+    for d in resolved:
+        entry = {"name": d["name"], "token": d["token"]}
+        if d.get("endpoint"):
+            entry["endpoint"] = d["endpoint"]
+        payload.append(entry)
+    body = json.dumps(payload, ensure_ascii=False, separators=(",", ":"))
+    gh = find_gh()
+    if not gh:
+        log("未找到 gh CLI，无法同步登录态到 GitHub。")
+        return False
+    proc = subprocess.run(
+        [gh, "secret", "set", "WB_ACCOUNTS_JSON", "-R", repo],
+        input=body.encode("utf-8"),
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+    )
+    if proc.returncode != 0:
+        err = (proc.stderr or b"").decode("utf-8", "replace").strip()
+        log("同步登录态到 GitHub 失败：%s" % (err or "gh 返回非零，请检查 gh auth status"))
+        return False
+    log("已同步 %d 个账号的登录态到 GitHub Secret WB_ACCOUNTS_JSON（%s）"
+        % (len(resolved), repo))
+    return True
+
+
 def main(argv):
     dry_run = "--dry-run" in argv or "-n" in argv
+    sync_only = "--sync-only" in argv
+    sync_cloud_enabled = sync_only or "--sync-cloud" in argv
     log("读取本机 WorkDaddy / WorkBuddy 最新登录态（只读，不改登录文件）……")
     resolved, skipped = resolve_accounts(dry_run=dry_run)
     if skipped:
@@ -271,8 +324,17 @@ def main(argv):
     for d in resolved:
         log("  - %s（%s）来源：%s，到期 %s" % (d["name"], d["masked"], d["source"], d["exp_text"]))
     if dry_run:
+        if sync_cloud_enabled:
+            log("dry-run：跳过同步 GitHub Secret。")
         log("dry-run：未调用签到接口。")
         return 0
+
+    if sync_cloud_enabled:
+        if not sync_cloud(resolved):
+            return 1
+        if sync_only:
+            log("仅同步模式：本次不在本机签到，等待云端定时任务执行。")
+            return 0
 
     payload = []
     for d in resolved:

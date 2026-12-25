@@ -1,12 +1,15 @@
 name: Buddy 加油站每日自动化
 
 on:
-  # 2026-12-25：云端定时已停用。
-  # 原因：WorkDaddy 同时登录多个账号时，云端用的是旧 token 快照；WorkDaddy/客户端
-  # 轮换登录态后，云端重放旧 token 会被判定会话失效，连带把桌面端账号顶下线。
-  # 改为在电脑上运行「本地签到.bat」（wb_local.py）：每次现读最新登录态，不刷新、
-  # 不改登录文件。只有在确认愿意承担掉登录风险、并已更新 Secret 时才设置仓库变量
-  # WB_CLOUD_ENABLED=true 手动启用云端执行。
+  schedule:
+    # 分工：本机计划任务每天 08:17/14:17/20:17 运行 `wb_local.py --sync-only`，
+    # 只读最新登录态写入 Secret WB_ACCOUNTS_JSON；云端错开 30 分钟，用该快照签到。
+    # 云端只携带 access token 调签到接口，不刷新 token、不改本机登录文件。
+    # 电脑关机一两天时，云端仍用最近一次同步的登录态完成签到。
+    # cron 按 UTC 计时，括号内为北京时间（UTC+8）。
+    - cron: "47 0 * * *"    # 00:47 UTC = 08:47 北京（本地 08:17 同步后）
+    - cron: "47 6 * * *"    # 06:47 UTC = 14:47 北京（本地 14:17 同步后）
+    - cron: "47 12 * * *"   # 12:47 UTC = 20:47 北京（本地 20:17 同步后）
   workflow_dispatch:
     inputs:
       push_provider:
@@ -49,9 +52,8 @@ jobs:
       - name: 执行签到与派猫猫
         id: run
         env:
-          WB_ACCESS_TOKEN: ${{ secrets.WB_ACCESS_TOKEN }}
-          # 多账号：JSON 数组 [{name, token[, webhook]}]，由本机 wb_accounts.py 生成
-          # 只要它存在就优先于单账号的 WB_ACCESS_TOKEN（两者都配时以它为准）
+          # 多账号：JSON 数组 [{name, token[, endpoint][, webhook]}]
+          # 由本机计划任务 wb_local.py --sync-only 定时用最新登录态覆盖
           WB_ACCOUNTS_JSON: ${{ secrets.WB_ACCOUNTS_JSON }}
           FEISHU_WEBHOOK: ${{ secrets.FEISHU_WEBHOOK }}
           # 爱语飞飞（iYUU 微信推送）：Secret IYUU_TOKEN + 渠道选 iyuu
@@ -61,22 +63,8 @@ jobs:
           WB_PUSH_PROVIDER: ${{ inputs.push_provider != '' && inputs.push_provider != 'default' && inputs.push_provider || vars.WB_PUSH_PROVIDER || 'feishu' }}
           WB_ENDPOINT: https://copilot.tencent.com
           WB_RESULT_FILE: ${{ runner.temp }}/wb_result.json
-          # 安全开关：未显式设为 true 时不执行云端签到（默认关闭）
-          WB_CLOUD_ENABLED: ${{ vars.WB_CLOUD_ENABLED }}
         run: |
           set -uo pipefail
-          if [ "${WB_CLOUD_ENABLED:-}" != "true" ]; then
-            echo "云端签到已停用：避免用旧 token 顶掉本机 WorkDaddy/客户端的登录态。"
-            echo "请在本机运行 本地签到.bat（或 管理账号.bat local）执行签到。"
-            {
-              echo "### Buddy 加油站每日自动化"
-              echo ""
-              echo "- 云端执行已停用（安全开关 WB_CLOUD_ENABLED 未设为 true）"
-              echo "- 请在本机运行 本地签到.bat（每次现读 WorkDaddy/客户端最新登录态）"
-            } >> "$GITHUB_STEP_SUMMARY"
-            echo "cloud_disabled" > "${{ runner.temp }}/wb_result.json"
-            exit 0
-          fi
           PY="${{ steps.py.outputs.python_path }}"
           set +e
           "$PY" wb_auto.py
