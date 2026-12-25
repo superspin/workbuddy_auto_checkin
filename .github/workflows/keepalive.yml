@@ -1,0 +1,40 @@
+name: 仓库保活（防止定时任务被暂停）
+
+on:
+  schedule:
+    # 公开仓库若连续 60 天没有任何仓库活动（提交等），GitHub 会自动暂停所有
+    # schedule 定时工作流。这里每月 1 日和 15 日各提交一次时间戳，间隔最多约
+    # 16 天，即使某次运行被丢弃也不会触发 60 天限制。
+    # cron 按 UTC 计时：03:23 UTC = 11:23 北京。
+    - cron: "23 3 1,15 * *"
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+concurrency:
+  group: repo-keepalive
+  cancel-in-progress: false
+
+jobs:
+  keepalive:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - name: 检出仓库
+        uses: actions/checkout@v4
+
+      - name: 更新时间戳并提交
+        run: |
+          set -euo pipefail
+          mkdir -p .github
+          date -u '+%Y-%m-%dT%H:%M:%SZ' > .github/keepalive.txt
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add .github/keepalive.txt
+          if git diff --cached --quiet; then
+            echo "内容无变化，跳过提交"
+            exit 0
+          fi
+          git commit -m "chore: keepalive $(date -u '+%Y-%m-%d')"
+          git push

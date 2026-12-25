@@ -153,3 +153,10 @@ python wb_accounts.py local           # 同上，等价本机签到
 手动本机签到仍可双击 `本地签到.bat`（不带 `--scheduled` 会暂停显示结果），或
 `管理账号.bat` → 选 `7`。注意：本机同步任务依赖 gh CLI 的已登录状态（PAT 过期或被撤销时
 会同步失败，需重新 `gh auth login`）。
+
+## 每月自动保活（2026-12-25 起）
+
+公开仓库如果连续 60 天没有仓库活动（提交等），GitHub 会自动暂停全部 `schedule`
+定时工作流。仓库新增 `.github/workflows/keepalive.yml`：每月 1 日和 15 日 11:23（北京）
+自动更新 `.github/keepalive.txt` 并提交一次，保持仓库活跃，避免每日签到和保活自身被暂停。
+也可在 Actions 页手动运行 `仓库保活（防止定时任务被暂停）` 验证。
