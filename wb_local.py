@@ -148,7 +148,8 @@ def collect_candidates():
         profile_name = os.path.basename(profile_dir)
         for path in glob.glob(os.path.join(acc_dir, "*.info")):
             uid_hint = os.path.splitext(os.path.basename(path))[0]
-            item = read_auth(path, "WorkDaddy/%s" % profile_name, uid_hint)
+            label = "WorkDaddy" if profile_name == "WorkDaddy" else "WorkDaddy/%s（旧版残留）" % profile_name
+            item = read_auth(path, label, uid_hint)
             if item:
                 candidates.append(item)
 
