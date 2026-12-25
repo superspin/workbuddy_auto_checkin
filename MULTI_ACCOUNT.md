@@ -120,3 +120,32 @@ WB_LOG_LEVEL=detail python wb_auto.py
 WB_ACCOUNTS_JSON='[{"name":"主号","token":"..."}]' python wb_auto.py
 WB_PUSH_PROVIDER=iyuu IYUU_TOKEN='IYUU...' python wb_auto.py
 ```
+
+## 本机签到（WorkDaddy 多开账号，2026-12-25 起默认）
+
+如果电脑上用 **WorkDaddy** 同时登录多个 WorkBuddy 账号，请**不要**再用 GitHub Actions
+云端定时或无脑手动触发：云端只能使用之前导出的 token 快照；WorkDaddy/客户端切换账号或
+刷新登录态后，旧 token 会失效，云端再拿旧 token 调接口会被服务端判定为失效会话，
+可能把桌面端当前登录账号顶下线（客户端提示「登录已失效」，会话任务被打断）。
+
+现在改为在电脑上运行以下任一方式：
+
+- 双击工作区里的 `本地签到.bat`；
+- 或双击 `管理账号.bat` → 选 `7`；
+- 或命令行 `python wb_accounts.py local`。
+
+它会：
+
+1. 每次运行时现读 WorkDaddy 账号备份与 WorkBuddy 当前登录文件，同一账号只取
+   **最新**的那份登录态；
+2. 仅解密 token 用于当次请求，**不写认证文件、不刷新 token、不切换账号**；
+3. 用与 WorkDaddy 自带的「循环账号静默签到」相同的方式调签到接口，最后按
+   `WB_PUSH_PROVIDER`（默认 `iyuu`）推送微信；
+4. 对过期/已吊销的账号直接跳过提示，不再拿失效 token 重放。
+
+已注册 Windows 计划任务 `WorkBuddy Buddy加油站自动签到`，每天 08:17 / 14:17 / 20:17
+自动执行 `本地签到.bat --scheduled`（与原来 GitHub Actions 的三个时间点一致，需要电脑开机）。
+
+GitHub Actions 的定时已移除，并加了安全开关：仓库变量 `WB_CLOUD_ENABLED` 未设为
+`true` 时，手动触发会直接提示「云端签到已停用」且不调用任何账号 token。
+如果以后想重新启用云端，需要先确保各账号 token 最新，再设置该变量；仍存在被轮换顶号的风险。
